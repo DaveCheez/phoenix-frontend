@@ -22,6 +22,17 @@ const VALIDATION_CODES = new Set([
   "UNEXPECTED_PRICE_FIELD",
   "CONFIGURATION_CONFLICT",
   "INVALID_QUANTITY",
+  "BUILD_NOT_AVAILABLE",
+  "BUILD_DEPENDENCY",
+  "BUILD_EXCLUSION",
+  "BUILD_REQUEST_INVALID",
+  "BUILD_REVIEW_REQUIRED",
+  "BUILD_CHANGED",
+  "BUILD_VEHICLE_CONFLICT",
+  "BUILD_VEHICLE_MISMATCH",
+  "BUILD_INCOMPLETE",
+  "IDEMPOTENCY_CONFLICT",
+  "IDEMPOTENCY_KEY_REQUIRED",
 ]);
 
 const SESSION_CODES = new Set([
@@ -45,6 +56,17 @@ const SAFE_LOG_CODES = new Set([
   "CART_LOCKS_UNAVAILABLE",
   "CART_UNKNOWN",
   "OK",
+  "BUILD_NOT_AVAILABLE",
+  "BUILD_DEPENDENCY",
+  "BUILD_EXCLUSION",
+  "BUILD_REQUEST_INVALID",
+  "BUILD_REVIEW_REQUIRED",
+  "BUILD_CHANGED",
+  "BUILD_VEHICLE_CONFLICT",
+  "BUILD_VEHICLE_MISMATCH",
+  "BUILD_INCOMPLETE",
+  "IDEMPOTENCY_CONFLICT",
+  "IDEMPOTENCY_KEY_REQUIRED",
 ]);
 
 const VALIDATION_MESSAGES = {
@@ -66,7 +88,7 @@ export function setCartClientLog(sink) {
 }
 
 export function logCartClient(operation, code, status) {
-  const safeOperation = operation === "cart-read" || operation === "cart-add" || operation === "cart-update" || operation === "cart-remove" || operation === "cart-clear" || operation === "cart-refresh" || operation === "cart-start" || operation === "cart-replace"
+  const safeOperation = operation === "cart-read" || operation === "cart-add" || operation === "cart-add-build" || operation === "cart-update" || operation === "cart-remove" || operation === "cart-clear" || operation === "cart-refresh" || operation === "cart-start" || operation === "cart-replace"
     ? operation
     : "cart-update";
   const safeCode = SAFE_LOG_CODES.has(code) ? code : "CART_UNKNOWN";
@@ -99,8 +121,8 @@ export function customerMessage(outcome, code) {
 }
 
 export class CartClientError extends Error {
-  constructor(outcome, code, status) {
-    const message = customerMessage(outcome, code);
+  constructor(outcome, code, status, detail) {
+    const message = customerDetail(code, detail) || customerMessage(outcome, code);
     super(message);
     this.name = "CartClientError";
     this.cartOutcome = outcome;
@@ -108,6 +130,13 @@ export class CartClientError extends Error {
     this.cartStatus = Number.isInteger(status) ? status : undefined;
     this.customerMessage = message;
   }
+}
+
+function customerDetail(code, detail) {
+  if (!SAFE_LOG_CODES.has(code) || typeof detail !== "string") return "";
+  const text = detail.trim();
+  if (!text || text.length > 240 || /[\r\n]/.test(text)) return "";
+  return text;
 }
 
 function moneyOrOmit(value, required) {
@@ -187,7 +216,39 @@ export function validateCartPayload(value) {
     if (typeof value.cart_review_token !== "string" || !REVIEW_TOKEN.test(value.cart_review_token)) return null;
     cart.cart_review_token = value.cart_review_token;
   }
+  if (value.builder == null) {
+    cart.builder = null;
+  } else {
+    const builder = validateBuilder(value.builder);
+    if (!builder) return null;
+    cart.builder = builder;
+  }
   return cart;
+}
+
+function validateBuilder(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const text = (key, max) => (typeof value[key] === "string" && value[key].trim() && value[key].length <= max ? value[key] : "");
+  const year = (key) => (Number.isInteger(value[key]) && value[key] >= 1900 && value[key] <= 2100 ? value[key] : null);
+  const yearFrom = year("year_from");
+  const yearTo = year("year_to");
+  const roof = value.roof_variant == null ? null : text("roof_variant", 80);
+  if (value.roof_variant != null && !roof) return null;
+  const builder = {
+    vehicle_slug: text("vehicle_slug", 80),
+    vehicle_name: text("vehicle_name", 120),
+    make: text("make", 100),
+    model: text("model", 100),
+    year_from: yearFrom,
+    year_to: yearTo,
+    wheelbase: text("wheelbase", 20),
+    wheelbase_label: text("wheelbase_label", 50),
+    roof_variant: roof,
+  };
+  if (!builder.vehicle_slug || !builder.vehicle_name || !builder.make || !builder.model || !builder.wheelbase || !builder.wheelbase_label || yearFrom == null || yearTo == null || yearFrom > yearTo) {
+    return null;
+  }
+  return builder;
 }
 
 function plainData(value) {
@@ -587,6 +648,47 @@ export function createCartController(deps) {
     }, { lockRequired: true, broadcast: true });
   }
 
+  async function addBuildToBasket(body, idempotencyKey) {
+    return run(async () => {
+      requireReady();
+      if (typeof idempotencyKey !== "string" || !/^[A-Za-z0-9_-]{8,80}$/.test(idempotencyKey)) {
+        throw new CartClientError("preflight", "CART_PREFLIGHT");
+      }
+      if (!(await fetchCsrf())) throw new CartClientError("preflight", "CART_PREFLIGHT");
+      generation += 1;
+      const seen = generation;
+      const result = await transport("/api/cart/add-build", {
+        method: "POST",
+        body,
+        headers: { ...csrfHeaders(csrfToken), "idempotency-key": idempotencyKey },
+      });
+      if (seen !== generation) throw new CartClientError("uncertain", "CART_STALE");
+      const code = typeof result.data?.code === "string" ? result.data.code : "";
+      const detail = typeof result.data?.error === "string" ? result.data.error : "";
+      if (result.ok && (result.status === 200 || result.status === 201) && result.data?.success === true) {
+        const read = await readBasket("cart-refresh");
+        if (read?.stale || read?.outcome !== "success") {
+          markUnconfirmed();
+          throw new CartClientError("uncertain", "CART_SERVICE_UNAVAILABLE", read?.status);
+        }
+        return { ok: true, broadcast: true, cart: state.cart };
+      }
+      if (code === "CART_SESSION_REQUIRED" || code === "GUEST_CART_MISSING" || code === "CART_ACCESS_UNAVAILABLE") {
+        const outcome = code === "GUEST_CART_MISSING" ? "missing_cart" : code === "CART_ACCESS_UNAVAILABLE" ? "access_unavailable" : "session_required";
+        applySession({ outcome, code, status: result.status }, result.data?.legacy_marker);
+        throw new CartClientError(outcome, code, result.status);
+      }
+      if (result.status != null && result.status >= 400 && result.status < 500 && VALIDATION_CODES.has(code)) {
+        throw new CartClientError("validation", code, result.status, detail);
+      }
+      if (!result.dispatched && result.status == null) {
+        throw new CartClientError("preflight", "CART_PREFLIGHT");
+      }
+      markUnconfirmed();
+      throw new CartClientError("uncertain", code || "CART_SERVICE_UNAVAILABLE", result.status);
+    }, { lockRequired: true, broadcast: true });
+  }
+
   function recoverBasket() {
     if (state.access === "temporary") return refreshBasket();
     if (state.access === "missing_cart") return openEmptyBasket();
@@ -599,6 +701,7 @@ export function createCartController(deps) {
     refreshBasket,
     syncAfterSubmittedOrder,
     addToCart,
+    addBuildToBasket,
     setQuantity,
     adjustQuantity,
     removeItem,

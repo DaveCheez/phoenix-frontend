@@ -1,5 +1,5 @@
 import type { H3Event } from "h3";
-import { readBody, setResponseHeader, setResponseStatus } from "h3";
+import { getRequestHeader, readBody, setResponseHeader, setResponseStatus } from "h3";
 
 import { sendCartBudget, type BudgetTransport } from "./cartBudget";
 import { logCartEvent, type CartConfig } from "./cartConfig";
@@ -16,13 +16,8 @@ import {
   writeBootstrapCookie,
   writeGuestCookie,
 } from "./cartCookies";
-import {
-  allowlistedAdd,
-  allowlistedRemove,
-  allowlistedUpdate,
-  csrfReadAllowed,
-  mutationGuards,
-} from "./cartGuard";
+import { allowlistedAdd, allowlistedRemove, allowlistedUpdate, csrfReadAllowed, mutationGuards } from "./cartGuard";
+import { allowAddBuildBody } from "./builderBody.js";
 import type { UpstreamResult } from "./cartTransport";
 
 export type DjangoCall = (input: {
@@ -232,6 +227,45 @@ export function handleAdd(event: H3Event, config: CartConfig, django: DjangoCall
     allow: allowlistedAdd,
     emptyMessage: "Start a basket before adding a product.",
   });
+}
+
+const BUILD_KEY = /^[A-Za-z0-9_-]{8,80}$/;
+
+export async function handleAddBuild(event: H3Event, config: CartConfig, django: DjangoCall) {
+  const guest = readGuestCookie(cookieHeader(event), config.dev);
+  if (guest.status !== "present") {
+    return sessionRequired(event, "Start a basket before adding a build.");
+  }
+  if (!mutationGuards(event, config, "guest")) return guardFailure(event);
+  const key = getRequestHeader(event, "idempotency-key") || "";
+  if (!BUILD_KEY.test(key)) {
+    return cartFailure(event, 400, "IDEMPOTENCY_KEY_REQUIRED", "An idempotency key is required.");
+  }
+  const body = await readBody<Record<string, unknown>>(event).catch(() => null);
+  const allowed = allowAddBuildBody(body);
+  if (!allowed.ok) return cartFailure(event, 400, allowed.code, allowed.error);
+  const result = await django({
+    path: "cart/add-build/",
+    method: "POST",
+    body: allowed.body,
+    bearer: guest.value,
+    idempotencyKey: key,
+  });
+  if (!result.ok) return cartFailure(event, result.status, result.code, result.error, result.retryAfter);
+  const outcome = result.body;
+  if (outcome.success !== true || !Array.isArray(outcome.lines) || typeof outcome.full_total !== "string") {
+    return cartFailure(event, 502, "CART_PROTOCOL_INCOMPATIBLE", "The basket service returned an unexpected response.");
+  }
+  setResponseStatus(event, result.status);
+  return {
+    success: true,
+    vehicle_slug: outcome.vehicle_slug,
+    wheelbase: outcome.wheelbase,
+    roof_variant: outcome.roof_variant ?? null,
+    lines: outcome.lines,
+    full_total: outcome.full_total,
+    currency: outcome.currency,
+  };
 }
 
 export function handleUpdate(event: H3Event, config: CartConfig, django: DjangoCall) {

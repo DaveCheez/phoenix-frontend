@@ -142,7 +142,48 @@ export function publicCart(value: unknown): Record<string, unknown> | null {
     }
     published.cart_review_token = cart.cart_review_token;
   }
+  const builder = publishBuilder(cart.builder);
+  if (builder === undefined) return null;
+  published.builder = builder;
   return published;
+}
+
+function publishBuilder(value: unknown): Record<string, unknown> | null | undefined {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  const text = (key: string, max: number) => {
+    const item = row[key];
+    return typeof item === "string" && item.trim().length > 0 && item.length <= max ? item : "";
+  };
+  const year = (key: string) => {
+    const item = row[key];
+    return Number.isInteger(item) && Number(item) >= 1900 && Number(item) <= 2100 ? item : null;
+  };
+  const vehicleSlug = text("vehicle_slug", 80);
+  const vehicleName = text("vehicle_name", 120);
+  const make = text("make", 100);
+  const model = text("model", 100);
+  const wheelbase = text("wheelbase", 20);
+  const wheelbaseLabel = text("wheelbase_label", 50);
+  const yearFrom = year("year_from");
+  const yearTo = year("year_to");
+  const roof = row.roof_variant;
+  const roofVariant = roof == null ? null : text("roof_variant", 80) || undefined;
+  if (!vehicleSlug || !vehicleName || !make || !model || !wheelbase || !wheelbaseLabel || yearFrom == null || yearTo == null || Number(yearFrom) > Number(yearTo) || roofVariant === undefined) {
+    return undefined;
+  }
+  return {
+    vehicle_slug: vehicleSlug,
+    vehicle_name: vehicleName,
+    make,
+    model,
+    year_from: yearFrom,
+    year_to: yearTo,
+    wheelbase,
+    wheelbase_label: wheelbaseLabel,
+    roof_variant: roofVariant,
+  };
 }
 
 function publicItem(value: unknown): Record<string, unknown> {

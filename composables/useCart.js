@@ -105,6 +105,7 @@ export function useCart() {
     refreshBasket: api.refreshBasket,
     recoverBasket: api.recoverBasket,
     addToCart: api.addToCart,
+    addBuildToBasket: api.addBuildToBasket,
     adjustQuantity: api.adjustQuantity,
     updateQuantity: api.setQuantity,
     updateCartItem: api.setQuantity,

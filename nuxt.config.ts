@@ -36,6 +36,7 @@ export default defineNuxtConfig({
       checkoutEnabled: false,
       orderSubmissionEnabled: false,
       stripePublishableKey: "",
+      builderEnabled: "",
     },
   },
 
@@ -66,7 +67,13 @@ export default defineNuxtConfig({
         "cache-control": "private, no-store, no-cache, must-revalidate",
       },
     },
+    "/api/builder/**": {
+      headers: {
+        "cache-control": "private, no-store, no-cache, must-revalidate",
+      },
+    },
     "/checkout": { prerender: false },
+    "/build": { prerender: false },
     "/orders": {
       prerender: false,
       headers: {

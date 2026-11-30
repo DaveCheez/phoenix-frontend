@@ -1,0 +1,12 @@
+Temporary raster reference assets. Not native vector artwork.
+
+sprinter-side-reference.png and sprinter-rear-reference.png were cropped from a Sprinter four-view sheet supplied locally on 30 November 2026 for this prototype.
+
+- Side file: the upper-left elevation, still facing right.
+- Rear file: the lower-right elevation, viewed from behind.
+- The white sheet was removed and the blue lines were recoloured to #d9d3c8.
+- Each crop keeps the source outline and aspect ratio. Nothing was redrawn.
+
+One sheet does not show both wheelbases. The builder uses the same body for MWB and LWB and labels that geometry as illustrative. The full four-view sheet is not shown in the builder.
+
+The owner accepted these two crops and the inline overlays for a live-site test on 30 November 2026. The same body is used for both wheelbases and is labelled as illustrative.
