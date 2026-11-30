@@ -126,7 +126,8 @@
               :autocomplete="field.autocomplete"
               :inputmode="field.inputmode"
               :disabled="inputsLocked"
-              class="w-full rounded border p-2 disabled:bg-gray-100"
+              :readonly="vehicleLocked(field.key)"
+              class="w-full rounded border p-2 disabled:bg-gray-100 read-only:bg-gray-100"
               :aria-invalid="fieldErrors[field.key] ? 'true' : 'false'"
               :aria-describedby="fieldErrors[field.key] ? `${field.key}-error` : undefined"
             />
@@ -137,6 +138,9 @@
               role="alert"
             >
               {{ fieldErrors[field.key] }}
+            </p>
+            <p v-else-if="builder && field.key === 'vehicle_year'" class="mt-1 text-sm text-gray-600">
+              This build is for {{ builder.year_from }}–{{ builder.year_to }}.
             </p>
           </div>
 
@@ -192,7 +196,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { logCartFailure } from "~/utils/cartClient";
 import { BASKET_BLOCK_MESSAGES, basketSubmissionBlock } from "~/utils/orderClient";
 
@@ -252,6 +256,33 @@ const textFields = [
 ];
 
 const lines = computed(() => (access.value === "ready" ? cart.value?.items || [] : []));
+const builder = computed(() => (cart.value?.builder && typeof cart.value.builder === "object" ? cart.value.builder : null));
+watch(builder, (value) => {
+  if (!value) return;
+  fields.vehicle_make = value.make;
+  fields.vehicle_model = value.model;
+  fields.vehicle_wheelbase = value.wheelbase_label;
+  if (value.year_from === value.year_to) fields.vehicle_year = String(value.year_from);
+}, { immediate: true });
+
+const vehicleLocked = (key) => {
+  if (!builder.value || inputsLocked.value) return false;
+  if (key === "vehicle_make" || key === "vehicle_model" || key === "vehicle_wheelbase") return true;
+  return key === "vehicle_year" && builder.value.year_from === builder.value.year_to;
+};
+
+const orderFields = () => {
+  if (!builder.value) return fields;
+  return {
+    ...fields,
+    vehicle_make: builder.value.make,
+    vehicle_model: builder.value.model,
+    vehicle_wheelbase: builder.value.wheelbase_label,
+    vehicle_year: builder.value.year_from === builder.value.year_to
+      ? String(builder.value.year_from)
+      : fields.vehicle_year,
+  };
+};
 const basketCode = computed(() => basketSubmissionBlock({
   cart: cart.value,
   access: access.value,
@@ -295,9 +326,17 @@ const submitOrder = async () => {
   if (submitDisabled.value) return;
   notice.value = "";
   fieldErrors.value = {};
+  const payload = orderFields();
+  if (builder.value) {
+    const year = Number(payload.vehicle_year);
+    if (!Number.isInteger(year) || year < builder.value.year_from || year > builder.value.year_to) {
+      fieldErrors.value = { vehicle_year: `Enter a year from ${builder.value.year_from} to ${builder.value.year_to}.` };
+      return;
+    }
+  }
   submitting.value = true;
   try {
-    await applyResult(await orders.submit(fields));
+    await applyResult(await orders.submit(payload));
   } finally {
     submitting.value = false;
     syncAttempt();

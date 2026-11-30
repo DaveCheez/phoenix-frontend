@@ -1,6 +1,8 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import BuildPlannerEntry from "~/components/home/BuildPlannerEntry.vue";
 import { asArray } from "~/utils/apiData";
+import { builderEnabled } from "~/utils/builderFlag";
 
 const config = useRuntimeConfig();
 const siteRoot = `${String(config.public.siteUrl || "").replace(/\/+$/, "")}/`;
@@ -26,6 +28,7 @@ useHead({
   link: [{ rel: "canonical", href: siteRoot }],
 });
 
+const builderEntryAvailable = computed(() => builderEnabled(config.public.builderEnabled));
 const fallbackSlides = ref([]);
 let fallbackSlidesPromise = null;
 
@@ -375,6 +378,8 @@ onUnmounted(() => {
       </div>
     </template>
   </section>
+
+  <BuildPlannerEntry v-if="builderEntryAvailable" />
 
   <div id="products">
     <AccessoriesGrid />
