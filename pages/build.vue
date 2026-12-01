@@ -114,9 +114,9 @@
               </label>
             </div>
             <div v-if="vehicle.roofVariants.length" class="mt-3">
-              <label class="block text-sm" for="builder-roof">Roof</label>
-              <select id="builder-roof" class="mt-1 w-full rounded border border-white/20 bg-[#17191c] px-3 py-3" :value="build.roofVariant || ''" @change="changeRoof($event.target.value)">
-                <option value="" disabled>Choose a roof</option>
+              <label class="block text-sm" for="builder-roof">Roof height</label>
+              <select id="builder-roof" class="mt-1 w-full rounded border border-white/20 bg-[#17191c] px-3 py-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-400" :value="build.roofVariant || ''" @change="changeRoof($event.target.value)">
+                <option value="" disabled>Choose a roof height</option>
                 <option v-for="roof in vehicle.roofVariants" :key="roof.slug" :value="roof.slug">{{ roof.label }}</option>
               </select>
             </div>
@@ -134,6 +134,8 @@
                   :slot-name="area"
                   @choose="choose"
                 />
+                <p v-if="configurationLine(vehicle, build, choiceFor(area))" class="mt-2 text-sm text-[#f4efe6]/75">{{ configurationLine(vehicle, build, choiceFor(area)) }}</p>
+                <p v-for="problem in problemsFor(choiceFor(area))" :key="problem.key" class="mt-2 text-sm text-amber-200" role="alert">{{ problem.message }}</p>
                 <div v-if="choosableGroups(choiceFor(area)).length" class="mt-3 space-y-3">
                   <fieldset v-for="optionGroup in choosableGroups(choiceFor(area))" :key="`${area}-${optionGroup.name}`" class="rounded border border-white/10 p-3">
                     <legend class="text-sm font-semibold">{{ optionGroup.name }}<span v-if="optionGroup.required">, required</span></legend>
@@ -159,7 +161,7 @@
           <ul class="divide-y divide-white/10">
             <li v-for="row in displayRows" :key="row.key" class="py-3">
               <span class="block break-words font-semibold">{{ row.name }}</span>
-              <span v-for="option in row.options" :key="`${row.key}-${option.group}`" class="block text-sm text-[#f4efe6]/70">{{ option.group }}: {{ option.name }}</span>
+              <span v-for="option in row.options" :key="`${row.key}-${option.group}-${option.name}`" class="block text-sm text-[#f4efe6]/70">{{ option.group }}: {{ option.name }}<template v-if="option.priceAdjustment && option.priceAdjustment !== '0.00'"> {{ formatMoney(option.priceAdjustment) }}</template></span>
               <span v-if="row.price" class="block text-sm">{{ row.price }}</span>
             </li>
           </ul>
@@ -213,6 +215,8 @@ import {
   canReview,
   choiceBlocked,
   choiceBySlug,
+  configurationLine,
+  editableGroups,
   formatMoney,
   normaliseCatalogue,
   normaliseQuote,
@@ -222,6 +226,7 @@ import {
   selectionFingerprint,
   summaryRows,
   viewLayers,
+  visibleQuoteOptions,
 } from "~/utils/buildCatalogue";
 import { createIdempotencyKey, transferAction } from "~/utils/buildTransfer";
 import { PURCHASE_TERMS } from "~/utils/purchaseTerms";
@@ -256,6 +261,7 @@ const previewHeight = ref(0);
 const quoting = ref(false);
 const sending = ref(false);
 const quoteError = ref("");
+const quoteProblems = ref([]);
 const basketMessage = ref("");
 const recoveryFeedback = ref("");
 const confirmed = ref(null);
@@ -313,14 +319,14 @@ const displayRows = computed(() => {
     return confirmed.value.lines.map((line) => ({
       key: line.choiceSlug,
       name: line.name,
-      options: shownOptions(line.choiceSlug, line.options),
+      options: visibleQuoteOptions(choiceBySlug(vehicle.value, line.choiceSlug), line.options),
       price: formatMoney(line.lineTotal),
     }));
   }
   return rows.value.map((row) => ({
     key: row.slug,
     name: row.name,
-    options: shownOptions(row.slug, row.options),
+    options: visibleQuoteOptions(choiceBySlug(vehicle.value, row.slug), row.options),
     price: "",
   }));
 });
@@ -368,6 +374,7 @@ watch(fingerprint, (next, previous) => {
   quoteSerial += 1;
   confirmed.value = null;
   quoteError.value = "";
+  quoteProblems.value = [];
   basketMessage.value = "";
 });
 
@@ -407,15 +414,26 @@ function choiceFor(area) {
 }
 
 function choosableGroups(choice) {
-  return (choice?.optionGroups || []).filter((group) => group.options.length > 1);
+  return editableGroups(choice);
 }
 
-function shownOptions(choiceSlug, options) {
-  const choice = choiceBySlug(vehicle.value, choiceSlug);
-  return (options || []).filter((option) => {
-    const group = choice?.optionGroups.find((entry) => entry.name === option.group);
-    return !group || group.options.length > 1;
-  });
+function problemsFor(choice) {
+  if (!choice) return [];
+  return quoteProblems.value.filter((problem) => problem.choiceSlug === choice.slug);
+}
+
+function problemMessage(row) {
+  const choice = choiceBySlug(vehicle.value, row?.choice_slug);
+  const name = choice?.name || "This product";
+  const group = typeof row?.group_name === "string" ? row.group_name : "";
+  if (!group) return "";
+  const reason = {
+    missing: "is not configured for this van",
+    inactive: "is unavailable",
+    ambiguous: "has more than one configured option",
+    invalid: "is not in its option group",
+  }[row?.reason] || "could not be used";
+  return `${name}: ${group} ${reason}.`;
 }
 
 function choiceOptions(area) {
@@ -445,6 +463,7 @@ async function reviewBuild() {
   const sent = JSON.stringify(body);
   quoting.value = true;
   quoteError.value = "";
+  quoteProblems.value = [];
   confirmed.value = null;
   try {
     const response = await $fetch("/api/builder/quote", { method: "POST", body, retry: 0 });
@@ -455,6 +474,12 @@ async function reviewBuild() {
   } catch (error) {
     if (serial !== quoteSerial) return;
     confirmed.value = null;
+    const invalid = Array.isArray(error?.data?.invalid) ? error.data.invalid : [];
+    quoteProblems.value = invalid.map((row, index) => ({
+      key: `${row?.choice_slug || "build"}-${index}`,
+      choiceSlug: typeof row?.choice_slug === "string" ? row.choice_slug : "",
+      message: problemMessage(row),
+    })).filter((row) => row.message);
     quoteError.value = error?.data?.error || "The build could not be reviewed.";
   } finally {
     if (serial === quoteSerial) quoting.value = false;
@@ -507,6 +532,7 @@ function confirmReset() {
   clearDraft();
   confirmed.value = null;
   quoteError.value = "";
+  quoteProblems.value = [];
   basketMessage.value = "";
   confirming.value = false;
 }

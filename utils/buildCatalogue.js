@@ -45,6 +45,29 @@ const MOUNTS = {
   side_ladder: null,
 };
 
+const MANAGED_DIMENSIONS = new Set(["vehicle", "wheelbase", "roof"]);
+
+export function isManagedGroup(group) {
+  return MANAGED_DIMENSIONS.has(group?.resolvedBy);
+}
+
+export function customerGroups(choice) {
+  return (choice?.optionGroups || []).filter((group) => !isManagedGroup(group));
+}
+
+export function editableGroups(choice) {
+  return customerGroups(choice).filter((group) => group.options.length > 1);
+}
+
+export function configurationLine(vehicle, state, choice) {
+  if (!choice?.optionGroups?.some((group) => isManagedGroup(group))) return "";
+  const wheelbase = vehicle?.wheelbases?.find((entry) => entry.code === state?.wheelbase);
+  const parts = [vehicle?.name, wheelbase?.label].filter(Boolean);
+  const roof = vehicle?.roofVariants?.find((entry) => entry.slug === state?.roofVariant);
+  if (roof?.label) parts.push(roof.label);
+  return parts.length ? `For your selected ${parts.join(" · ")}` : "";
+}
+
 const MONEY = /^[0-9]+\.[0-9]{2}$/;
 const TOKEN = /^[0-9a-f]{64}$/;
 const KEY = /^[A-Za-z0-9_-]{8,80}$/;
@@ -159,6 +182,7 @@ function normaliseGroup(value) {
   if (!value || typeof value !== "object") return null;
   const name = text(value.name, 120);
   if (!name || typeof value.required !== "boolean") return null;
+  const resolvedBy = MANAGED_DIMENSIONS.has(value.resolved_by) ? value.resolved_by : null;
   const options = Array.isArray(value.options)
     ? value.options.map((option) => {
       const id = option?.id;
@@ -174,7 +198,7 @@ function normaliseGroup(value) {
     }).filter(Boolean)
     : [];
   if (!options.length) return null;
-  return { name, required: value.required, options };
+  return { name, required: value.required, resolvedBy, options };
 }
 
 export function blankSelection() {
@@ -307,23 +331,59 @@ export function applyRules(catalogue, state) {
       changed = true;
     }
   }
+  reconcileOptions(vehicle, next, notices);
+  return { state: next, notices };
+}
+
+function locateOption(choice, id) {
+  for (const group of choice?.optionGroups || []) {
+    const option = group.options.find((entry) => entry.id === id);
+    if (option) return { group, option };
+  }
+  return null;
+}
+
+function reconcileOptions(vehicle, next, notices) {
   for (const [slug, ids] of Object.entries(next.options)) {
     const choice = choiceBySlug(vehicle, slug);
-    const allowed = new Set((choice?.optionGroups || []).flatMap((group) => group.options.map((option) => option.id)));
-    next.options[slug] = ids.filter((id) => allowed.has(id));
-    if (!Object.values(next.choices).includes(slug)) delete next.options[slug];
+    if (!choice || !Object.values(next.choices).includes(slug)) {
+      delete next.options[slug];
+      continue;
+    }
+    const kept = [];
+    const reported = new Set();
+    for (const id of ids) {
+      const located = locateOption(choice, id);
+      if (!located) {
+        notices.push(`${choice.name}: a saved option is not available for this van.`);
+        continue;
+      }
+      if (isManagedGroup(located.group)) {
+        if (!reported.has(located.group.name)) {
+          notices.push(`${choice.name}: ${located.option.name} is not kept. ${located.group.name} follows your selected van.`);
+          reported.add(located.group.name);
+        }
+        continue;
+      }
+      kept.push(id);
+    }
+    next.options[slug] = kept;
   }
-  return { state: next, notices };
 }
 
 function defaultOptionIds(choice) {
   const ids = [];
-  for (const group of choice.optionGroups) {
+  for (const group of customerGroups(choice)) {
     const defaults = group.options.filter((option) => option.isDefault);
     if (group.options.length === 1) ids.push(group.options[0].id);
     else if (defaults.length === 1) ids.push(defaults[0].id);
   }
   return ids;
+}
+
+function customerOptionIds(choice, ids) {
+  const allowed = new Set(customerGroups(choice).flatMap((group) => group.options.map((option) => option.id)));
+  return (ids || []).filter((id) => allowed.has(id));
 }
 
 export function selectChoice(catalogue, state, area, slug) {
@@ -389,7 +449,7 @@ export function setOption(catalogue, state, choiceSlug, optionId) {
     return { state: current, notices: [] };
   }
   const group = choice.optionGroups.find((entry) => entry.options.some((option) => option.id === optionId));
-  if (!group) return { state: current, notices: [] };
+  if (!group || isManagedGroup(group)) return { state: current, notices: [] };
   const groupIds = new Set(group.options.map((option) => option.id));
   const kept = (current.options[choiceSlug] || []).filter((id) => !groupIds.has(id));
   current.options[choiceSlug] = [...kept, optionId];
@@ -408,7 +468,7 @@ export function missingRequired(catalogue, state) {
   const missing = [];
   for (const choice of selectedChoices(catalogue, state)) {
     const selected = new Set(state.options?.[choice.slug] || []);
-    for (const group of choice.optionGroups) {
+    for (const group of customerGroups(choice)) {
       if (group.required && !group.options.some((option) => selected.has(option.id))) {
         missing.push({ choiceSlug: choice.slug, group: group.name });
       }
@@ -434,7 +494,7 @@ export function quoteRequest(catalogue, state) {
     roof_variant: vehicle.roofVariants.length ? state.roofVariant : null,
     lines: selectedChoices(catalogue, state).map((choice) => ({
       choice_slug: choice.slug,
-      option_ids: (state.options[choice.slug] || []).slice(),
+      option_ids: customerOptionIds(choice, state.options[choice.slug]),
       quantity: 1,
     })),
   };
@@ -450,12 +510,13 @@ export function selectionFingerprint(catalogue, state) {
 export function summaryRows(catalogue, state) {
   return selectedChoices(catalogue, state).map((choice) => {
     const selected = new Set(state.options?.[choice.slug] || []);
-    const options = choice.optionGroups.flatMap((group) => group.options
+    const options = customerGroups(choice).flatMap((group) => group.options
       .filter((option) => selected.has(option.id))
       .map((option) => ({
         group: group.name,
         name: option.name,
         priceAdjustment: option.priceAdjustment,
+        source: "customer",
       })));
     return {
       slug: choice.slug,
@@ -546,6 +607,15 @@ export function serialiseSelection(state, transfer = emptyTransfer()) {
   });
 }
 
+export function visibleQuoteOptions(choice, options) {
+  return (options || []).filter((option) => {
+    if (option?.source === "vehicle" || option?.source === "wheelbase" || option?.source === "roof") return true;
+    const group = choice?.optionGroups?.find((entry) => entry.name === option?.group);
+    if (group && isManagedGroup(group)) return true;
+    return !group || group.options.length > 1;
+  });
+}
+
 export function normaliseQuote(value, fingerprint) {
   if (!value || value.success !== true || !fingerprint) return null;
   if (typeof value.build_review_token !== "string" || !TOKEN.test(value.build_review_token)) return null;
@@ -559,6 +629,7 @@ export function normaliseQuote(value, fingerprint) {
         group: text(option?.group_name, 120),
         name: text(option?.option_name, 120),
         priceAdjustment: money(option?.price_adjustment),
+        source: option?.source === "vehicle" || option?.source === "wheelbase" || option?.source === "roof" || option?.source === "customer" ? option.source : "",
       }))
       : [];
     if (options.some((option) => !option.group || !option.name || !option.priceAdjustment)) return null;
