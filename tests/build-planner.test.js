@@ -7,6 +7,8 @@ import { allowAddBuildBody, allowQuoteBody } from "../utils/builderBody.js";
 import {
   applyRules,
   canReview,
+  configurationLine,
+  editableGroups,
   initialSelection,
   normaliseCatalogue,
   quoteRequest,
@@ -14,9 +16,11 @@ import {
   selectChoice,
   selectionFingerprint,
   setOption,
+  setRoofVariant,
   setWheelbase,
   summaryRows,
   viewLayers,
+  visibleQuoteOptions,
 } from "../utils/buildCatalogue.js";
 import { transferAction } from "../utils/buildTransfer.js";
 import { createCartController, validateCartPayload } from "../utils/cartClient.js";
@@ -234,10 +238,155 @@ test("the add-build body is the reviewed selection and nothing else", () => {
   assert.equal(allowAddBuildBody({ ...quoteRequest(catalogue, state) }).code, "BUILD_REVIEW_REQUIRED");
 });
 
+const shared = normaliseCatalogue({
+  success: true,
+  vehicles: [{
+    slug: "sprinter-shared",
+    name: "Mercedes Sprinter",
+    make: "Mercedes",
+    model: "Sprinter",
+    year_from: 2006,
+    year_to: 2018,
+    wheelbases: [{ code: "mwb", label: "MWB" }, { code: "lwb", label: "LWB" }],
+    roof_variants: [{ slug: "low", label: "Low roof" }, { slug: "medium", label: "Medium roof" }],
+    choices: [
+      boundChoice("shared-rack", "Shared Rack", "roof", "roof-retro", "100.00", [21, 22, 23, 24, 25], [26, 27]),
+      boundChoice("shared-steps", "Shared Steps", "steps", "steps", "50.00", [31, 32, 33, 34, 35], []),
+      {
+        slug: "named-vehicle",
+        name: "Named Vehicle Group",
+        mounting_area: "right_rear_door",
+        illustration_key: "cargo-panel",
+        product_slug: "named-vehicle",
+        base_price: "80.00",
+        wheelbases: ["mwb", "lwb"],
+        roof_variants: [],
+        prerequisites: [],
+        option_groups: [{
+          name: "Vehicle",
+          required: true,
+          resolved_by: null,
+          options: [
+            { id: 41, name: "Current", price_adjustment: "0.00", is_default: false },
+            { id: 42, name: "Earlier", price_adjustment: "5.00", is_default: false },
+          ],
+        }],
+      },
+    ],
+  }],
+}).catalogue;
+
+function boundChoice(slug, name, area, illustration, price, boundIds, extraIds) {
+  const [vehicleId, mwbId, lwbId, lowId, mediumId] = boundIds;
+  const groups = [
+    boundGroup("Vehicle", "vehicle", [{ id: vehicleId, name: "Sprinter", price_adjustment: "0.00" }]),
+    boundGroup("Wheelbase", "wheelbase", [
+      { id: mwbId, name: "MWB", price_adjustment: "0.00" },
+      { id: lwbId, name: "LWB", price_adjustment: slug === "shared-rack" ? "40.00" : "0.00" },
+    ]),
+    boundGroup("Roof Height", "roof", [
+      { id: lowId, name: "Low roof", price_adjustment: "0.00", is_default: true },
+      { id: mediumId, name: "Medium roof", price_adjustment: slug === "shared-rack" ? "15.00" : "0.00" },
+    ]),
+  ];
+  if (extraIds.length) {
+    groups.push({
+      name: "Lights",
+      required: true,
+      resolved_by: null,
+      options: [
+        { id: extraIds[0], name: "Spot", price_adjustment: "10.00", is_default: false },
+        { id: extraIds[1], name: "None", price_adjustment: "0.00", is_default: false },
+      ],
+    });
+  }
+  return {
+    slug,
+    name,
+    mounting_area: area,
+    illustration_key: illustration,
+    product_slug: slug,
+    base_price: price,
+    wheelbases: ["mwb", "lwb"],
+    roof_variants: [],
+    prerequisites: [],
+    option_groups: groups,
+  };
+}
+
+function boundGroup(name, resolvedBy, options) {
+  return {
+    name,
+    required: true,
+    resolved_by: resolvedBy,
+    options: options.map((option) => ({ is_default: false, ...option })),
+  };
+}
+
+test("builder-managed groups are chosen once and extras stay on the product", () => {
+  const rack = shared.vehicles[0].choices.find((choice) => choice.slug === "shared-rack");
+  assert.deepEqual(editableGroups(rack).map((group) => group.name), ["Lights"]);
+  assert.deepEqual(editableGroups(shared.vehicles[0].choices.find((choice) => choice.slug === "named-vehicle")).map((group) => group.name), ["Vehicle"]);
+  let state = setWheelbase(shared, initialSelection(shared), "lwb").state;
+  assert.equal(canReview(shared, state), false);
+  state = setRoofVariant(shared, state, "medium").state;
+  state = selectChoice(shared, state, "roof", "shared-rack").state;
+  state = selectChoice(shared, state, "steps", "shared-steps").state;
+  assert.equal(canReview(shared, state), false);
+  assert.equal(configurationLine(shared.vehicles[0], state, rack), "For your selected Mercedes Sprinter · LWB · Medium roof");
+  const blocked = setOption(shared, state, "shared-rack", 23);
+  assert.deepEqual(blocked.state.options["shared-rack"], []);
+  state = setOption(shared, state, "shared-rack", 26).state;
+  assert.deepEqual(state.options["shared-rack"], [26]);
+  const body = quoteRequest(shared, state);
+  assert.equal(body.roof_variant, "medium");
+  assert.equal(body.wheelbase, "lwb");
+  assert.deepEqual(body.lines.map((line) => [line.choice_slug, line.option_ids]), [
+    ["shared-rack", [26]],
+    ["shared-steps", []],
+  ]);
+  state.options["shared-rack"] = [23, 26];
+  assert.deepEqual(quoteRequest(shared, state).lines[0].option_ids, [26]);
+  const changed = setWheelbase(shared, state, "mwb");
+  assert.equal(changed.state.wheelbase, "mwb");
+  assert.deepEqual(changed.state.options["shared-rack"], [26]);
+  assert.match(changed.notices.join(" "), /Shared Rack: LWB is not kept\. Wheelbase follows your selected van/);
+  assert.notEqual(selectionFingerprint(shared, changed.state), selectionFingerprint(shared, { ...state, wheelbase: "lwb" }));
+
+  const restored = restoreSelection(JSON.stringify({
+    schema: 2,
+    build: {
+      schema: 2,
+      vehicleSlug: "sprinter-shared",
+      wheelbase: "lwb",
+      roofVariant: "medium",
+      choices: { roof: "shared-rack" },
+      options: { "shared-rack": [23, 26, 99] },
+    },
+  }), shared);
+  assert.deepEqual(restored.state.options["shared-rack"], [26]);
+  assert.match(restored.notices.join(" "), /not available for this van/);
+  assert.match(restored.notices.join(" "), /follows your selected van/);
+
+  const quoted = visibleQuoteOptions(catalogue.vehicles[0].choices[0], [
+    { group: "Specification", name: "Standard", priceAdjustment: "0.00", source: "customer" },
+    { group: "Wheelbase", name: "LWB", priceAdjustment: "40.00", source: "wheelbase" },
+    { group: "Lights", name: "Spot", priceAdjustment: "10.00", source: "customer" },
+  ]);
+  assert.deepEqual(quoted.map((option) => option.name), ["LWB", "Spot"]);
+});
+
 test("the page uses the shared layout, catalogue and one basket transfer", () => {
   const page = readFileSync(new URL("../pages/build.vue", import.meta.url), "utf8");
   const layout = readFileSync(new URL("../layouts/default.vue", import.meta.url), "utf8");
   const checkout = readFileSync(new URL("../pages/checkout.vue", import.meta.url), "utf8");
+  assert.match(page, /Roof height/);
+  assert.match(page, /configurationLine/);
+  assert.match(page, /editableGroups/);
+  assert.equal(page.includes("group.name.includes"), false);
+  const productPage = readFileSync(new URL("../pages/product/[slug].vue", import.meta.url), "utf8");
+  assert.match(productPage, /:option-groups="optionGroups"/);
+  assert.equal(productPage.includes("resolved_by"), false);
   assert.match(page, /builderEnabled/);
   assert.match(page, /statusCode:\s*404/);
   assert.match(page, /Illustrative configuration - not to scale/);
